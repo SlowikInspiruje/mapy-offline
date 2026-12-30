@@ -1,0 +1,154 @@
+# Budowanie map offline raz na kwartał. Miejsce w repozytorium z mapami: .github/workflows/maps.yml, a w głównym folderze regions.py.
+#
+# Start: zakładka Actions → Mapy → Run workflow, albo z zewnątrz (np. zadanie cykliczne na własnym serwerze):
+#   gh workflow run maps.yml -R SlowikInspiruje/mapy-offline            (opcjonalnie: -f countries="pl sk")
+# Celowo bez „schedule”: w publicznym repozytorium GitHub wyłącza harmonogram po 60 dniach bez zmian.
+#
+# Kolejność: wydanie robocze (niewidoczne) → każdy kraj osobno: budowa, sprawdzenie, wgranie → spis na końcu → publikacja całości naraz.
+# Kraj, który się nie udał, zostaje w spisie ze starą mapą. Poprzednie wydanie jest kasowane dopiero przy następnej budowie.
+name: Mapy
+on:
+  workflow_dispatch:
+    inputs:
+      countries:
+        description: 'Kody krajów oddzielone spacją, np. pl sk; puste = wszystkie'
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: mapy
+  cancel-in-progress: false
+env:
+  REGIONS_DIR: ${{ github.workspace }}/regions
+  MIN_FREE_GB: '1'
+  THREADS: '4'
+  HEAP: 8g
+  TIGHT: '1'
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - id: plan
+        env:
+          COUNTRIES: ${{ inputs.countries }}
+        run: |
+          set -euo pipefail
+          mkdir -p state
+          # poprzedni spis; brak wydań = pierwsze uruchomienie, ale błąd sieci ma zatrzymać budowę
+          if [ "$(gh release list --exclude-drafts --limit 1 --json tagName --jq length)" != 0 ]; then gh release download --pattern index.json --output state/previous.json; fi
+          day=$(date -u +%F); release=$day
+          for s in '' b c d e f; do release=$day$s; gh release view "$release" >/dev/null 2>&1 || break; done
+          read -ra list <<< "$COUNTRIES"
+          matrix=$(python3 regions.py list --json "${list[@]}")
+          [ "$matrix" != '[]' ] || { echo "Nieznane kraje: $COUNTRIES"; exit 1; }
+          printf '%s\n' 'Mapy offline dla SunTimer i innych aplikacji autora (PMTiles, schemat OpenMapTiles, przybliżenia 6–14).' '' \
+            'Dane mapy © OpenStreetMap contributors, licencja ODbL 1.0: https://www.openstreetmap.org/copyright' \
+            'Schemat © OpenMapTiles, CC-BY 4.0: https://openmaptiles.org' 'Źródło danych: Geofabrik, https://download.geofabrik.de' > state/notes.md
+          gh release create "$release" --draft --title "Mapy $release" --notes-file state/notes.md
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: state
+          path: state
+
+  build:
+    needs: plan
+    name: ${{ matrix.country }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      COUNTRY: ${{ matrix.country }}
+      RELEASE: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: state
+          path: state
+      - name: Miejsce na dysku
+        run: |
+          # zbędne tu zestawy programów; gwarantowane jest tylko 14 GB
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h "$GITHUB_WORKSPACE"; free -h
+      - name: Budowa
+        run: python3 regions.py build "$COUNTRY" --release "$RELEASE" --previous state/previous.json
+      - name: Sprawdzenie
+        run: python3 regions.py check "$COUNTRY" --previous state/previous.json
+      - name: Wgranie do wydania roboczego
+        run: gh release upload "$RELEASE" "$REGIONS_DIR/out/$RELEASE"/*.pmtiles --clobber
+      - uses: actions/upload-artifact@v7
+        with:
+          name: country-${{ matrix.country }}
+          path: ${{ env.REGIONS_DIR }}/out/countries/*.json
+      - name: Dziennik po błędzie
+        if: failure()
+        run: tail -n 60 "$REGIONS_DIR"/log/*.log; df -h "$GITHUB_WORKSPACE"
+
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: state
+          path: state
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: country-*
+          path: fragments
+          merge-multiple: true
+      - name: Spis i kontrola wgranych plików
+        run: |
+          python3 regions.py index --release "$RELEASE" --previous state/previous.json --fragments fragments
+          python3 regions.py remote
+      - name: Publikacja
+        run: |
+          # spis trafia do wydania roboczego jako ostatni; publikacja przełącza „latest” jednym ruchem
+          gh release upload "$RELEASE" "$REGIONS_DIR/out/index.json" --clobber
+          gh release edit "$RELEASE" --draft=false --latest
+          python3 regions.py prune --previous state/previous.json
+      - name: Usunięcie nieudanego wydania roboczego
+        if: failure()
+        run: |
+          if [ "$(gh release view "$RELEASE" --json isDraft --jq .isDraft)" = true ]; then gh release delete "$RELEASE" --yes; fi
+      - name: Kraje bez nowej mapy
+        if: ${{ needs.build.result != 'success' }}
+        run: |
+          echo '::error::Nie wszystkie kraje się zbudowały; w spisie mają poprzednią mapę (szczegóły w zadaniach krajów).'
+          exit 1
