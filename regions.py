@@ -54,22 +54,24 @@ from shapely.ops import linemerge, polygonize, unary_union
 LAYERS = 'landcover,landuse,waterway,water,building,transportation,boundary,water_name,transportation_name,mountain_peak,place'     # używane w MapStyle.kt
 MIN_ZOOM, MAX_ZOOM = 6, 14
 WHOLE_MB = 600; MAX_BYTES = 1_900_000_000
-OUTLINE_KM = 0.25; EDGE_KM = 0.35; SMALL_KM2 = 1.0      # uproszczenie obrysu, zapas przy cięciu, najmniejsza wyspa lub dziura w obrysie
+OUTLINE_KM = 0.25; EDGE_KM = 0.35; SMALL_KM2 = 1.0; GAP_KM = 50      # uproszczenie obrysu, zapas przy cięciu, najmniejsza wyspa lub dziura w obrysie, najdłuższa luka w granicy do domknięcia
 ATTRIBUTION = '© OpenMapTiles © OpenStreetMap contributors'
 MIN_FREE = float(os.environ.get('MIN_FREE_GB', 40)) * 1e9; THREADS = os.environ.get('THREADS', '2'); HEAP = os.environ.get('HEAP', '2g'); TIGHT = os.environ.get('TIGHT') == '1'
 
-# Kraje w spisie: kod ISO → źródło Geofabrik i wyjątki. level – poziom podziału, deeper – część dzielona dalej, trim – słowa pomijane w nazwie i id, trim_id – tylko w id, slug – z której nazwy powstaje id,
+# Kraje w spisie: kod ISO → źródło Geofabrik i wyjątki. level – poziom podziału, deeper – część dzielona dalej (poziom albo numery relacji), parts – ile ma być części (inna liczba = błąd, żaden region nie znika po cichu), trim – słowa pomijane w nazwie i id, trim_id – tylko w id, slug – z której nazwy powstaje id, names – polskie nazwy, których nie ma w OSM,
 # passes – na ile podejść budować, gdy mało dysku (TIGHT=1).
 COUNTRIES = {
-    'PL': dict(source='poland', trim=r'^województwo '),
-    'CZ': dict(source='czech-republic', trim_id=r'^Hlavní město | kraj$|^Kraj '),
+    'PL': dict(source='poland', parts=16, trim=r'^województwo '),
+    'CZ': dict(source='czech-republic', parts=14, trim_id=r'^Hlavní město | kraj$|^Kraj '),
     'SK': dict(source='slovakia'), 'LT': dict(source='lithuania'), 'LV': dict(source='latvia'), 'EE': dict(source='estonia'), 'GR': dict(source='greece'),
-    'IT': dict(source='italy', level=4),
-    'GB': dict(source='united-kingdom', level=4, deeper={'GB-ENG': 5}),
+    'IT': dict(source='italy', level=4, parts=20),
+    # Anglia: dziewięć regionów statystycznych (NUTS 1, relacje); poziom 5 w OSM to związki gmin, które nie pokrywają kraju
+    'GB': dict(source='united-kingdom', level=4, slug='name:en', parts=12, deeper={'GB-ENG': [151164, 151261, 151012, 151279, 151283, 151336, 175342, 151304, 151339]},
+        names={151164: 'Północno-wschodnia Anglia', 151261: 'Północno-zachodnia Anglia', 151336: 'Wschodnia Anglia', 175342: 'Wielki Londyn', 151304: 'Południowo-wschodnia Anglia', 151339: 'Południowo-zachodnia Anglia'}),
     'IE': dict(source='ireland-and-northern-ireland'),
-    'DE': dict(source='germany', level=4, passes=6),
+    'DE': dict(source='germany', level=4, parts=16, passes=6),
     'BD': dict(source='bangladesh'),
-    'IN': dict(source='india', level=4, slug='name:en'),
+    'IN': dict(source='india', level=4, parts=36, slug='name:en'),
 }
 TOOLS = {
     'planetiler.jar': ('https://github.com/onthegomap/planetiler/releases/download/v0.12.0/planetiler.jar', 'ac28bc89eeca0067519fcb98996a6b4ed662e1c0cd3afdb2952e7174c19f6352'),
@@ -123,12 +125,20 @@ class Meter:
         if low: fail(f'zatrzymano: wolne miejsce spadło poniżej {MIN_FREE / 1e9:.0f} GB')
         if p.returncode: fail(f'{os.path.basename(cmd[0])}: kod {p.returncode}, dziennik {logfile}')
 
-def fetch(url, path):
+def fetch(url, path, size=None):
+    """
+    Pobiera ze wznawianiem. Kod 0 z curla nie wystarcza (bywa też po błędzie 404): plik musi istnieć i mieć długość [size], gdy ją znamy.
+    Geofabrik ma kilka serwerów, a przy publikacji część z nich prawie nic nie wysyła: poniżej 1 MB/s przez pół minuty łączymy się od nowa, zwykle już z innym.
+    """
     if os.path.exists(path): return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    for i in range(6):
-        if subprocess.run(['curl', '-fsSL', '-C', '-', '--retry', '5', '--retry-delay', '10', '-o', path + '.part', url], stdin=subprocess.DEVNULL).returncode == 0: os.replace(path + '.part', path); return
-        time.sleep(10)
+    os.makedirs(os.path.dirname(path), exist_ok=True); part = path + '.part'; have = lambda: os.path.getsize(part) if os.path.exists(part) else 0; idle = 0; code = 0
+    while idle < 10:
+        if size and have() > size: os.remove(part)
+        start = have()
+        # bez --retry: curl przy ponowieniu kasuje to, co pobrał, a tutaj każda próba zaczyna od końca poprzedniej
+        if not size or start < size: code = subprocess.run(['curl', '-fsSL', '--connect-timeout', '15', '--speed-limit', '1000000' if size and idle < 6 else '10000', '--speed-time', '30', '-C', '-', '-o', part, url], stdin=subprocess.DEVNULL).returncode
+        if have() and (have() == size if size else code == 0): os.replace(part, path); return
+        idle = 0 if have() > start + 1e6 else idle + 1; log(f'pobieranie przerwane (kod {code}, {have() / 1e6:.0f} z {size / 1e6 if size else 0:.0f} MB), łączę się ponownie'); time.sleep(min(60, 2 + 10 * idle))
     fail('nie udało się pobrać ' + url)
 def tool(name):
     key = name if name in TOOLS else f'{platform.system()}-{platform.machine()}'; path = f'{WORK}/bin/{name}'
@@ -165,10 +175,23 @@ def source(name):
     """Pobiera plik kraju i sprawdza sumę MD5 z Geofabrik."""
     path = f'{WORK}/src/{name}.osm.pbf'
     if os.path.exists(path): return path
-    url = subprocess.run(['curl', '-fsSIL', '--retry', '5', '-o', '/dev/null', '-w', '%{url_effective}', catalog()[name]['urls']['pbf']], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
-    log('pobieram', url); fetch(url, path + '.new')
-    want = subprocess.run(['curl', '-fsSL', '--retry', '5', url + '.md5'], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout.split()[0]
-    if digest(path + '.new', 'md5') != want: os.remove(path + '.new'); fail('zła suma MD5: ' + url)
+    # Geofabrik ma kilka serwerów. Gdy publikuje nowe pliki (ok. północy UTC), część odpowiada 404 albo wcale, więc pytamy do skutku.
+    def ask(*args):
+        for i in range(12):
+            r = subprocess.run(['curl', '-fsSL', '--connect-timeout', '20', '--max-time', '60', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip(): return r.stdout
+            log('serwer nie odpowiada, próba', i + 1, r.stderr.strip()); time.sleep(min(60, 10 + 10 * i))
+        fail('brak odpowiedzi: ' + args[-1])
+    for turn in range(3):
+        for f in (path + '.new.part', path + '.new'):
+            if os.path.exists(f): os.remove(f)      # resztka może być z innego wydania
+        try:
+            url, size = ask('-I', '-o', '/dev/null', '-w', '%{url_effective} %header{content-length}', catalog()[name]['urls']['pbf']).split()[:2]; log('pobieram', url, f'{int(size) / 1e6:.0f} MB')
+            want = ask(url + '.md5').split()[0]; fetch(url, path + '.new', int(size))
+        except SystemExit as e: log(e, '– pytam o adres od nowa'); continue      # plik z tą datą mógł właśnie zniknąć
+        if digest(path + '.new', 'md5') == want: break
+        log('zła suma MD5, od nowa')
+    else: fail('nie udało się pobrać źródła ' + name)
     os.replace(path + '.new', path); return path
 def data_date(pbf):
     r = osmium.io.Reader(pbf, osmium.osm.NOTHING); d = r.header().get('osmosis_replication_timestamp'); r.close()
@@ -180,19 +203,19 @@ class Plane:
     def __init__(self, lat): self.x = 111.32 * math.cos(math.radians(lat)); self.y = 110.95
     def back(self, g): return shapely.transform(g, lambda a: a / [self.x, self.y])
 class Border:
-    def __init__(self, relation, tags): self.relation = relation; self.tags = tags; self.level = int(tags['admin_level']); self.ways = []; self.lines = []; self.shape = None; self.parent = None; self.id = None; self.outline = None
-def borders(pbf):
-    """Granice administracyjne do poziomu 6; te, których plik nie zawiera w całości (sąsiedzi), odpadają."""
+    def __init__(self, relation, tags): self.relation = relation; self.tags = tags; self.level = int(tags.get('admin_level') or 0); self.ways = []; self.lost = 0; self.lines = []; self.shape = None; self.parent = None; self.id = None; self.outline = None
+def borders(pbf, extra=()):
+    """Granice administracyjne do poziomu 6 i relacje [extra]. lost = ilu odcinków brakuje w pliku: u sąsiadów wielu, ale czasem jednego także we własnym kraju (Geofabrik przycina pliki)."""
     found = []; FP = osmium.FileProcessor; E = osmium.osm; ID = osmium.filter.IdFilter
-    for o in FP(pbf, E.RELATION).with_filter(osmium.filter.KeyFilter('admin_level')):
+    for o in FP(pbf, E.RELATION).with_filter(osmium.filter.KeyFilter('boundary')):
         g = dict((t.k, t.v) for t in o.tags)
-        if g.get('boundary') == 'administrative' and g.get('admin_level') in ('2', '3', '4', '5', '6') and g.get('type') in ('boundary', 'multipolygon'):
+        if o.id in extra or g.get('boundary') == 'administrative' and g.get('admin_level') in ('2', '3', '4', '5', '6') and g.get('type') in ('boundary', 'multipolygon'):
             b = Border(o.id, g); b.ways = [m.ref for m in o.members if m.type == 'w' and m.role in ('outer', 'inner', '')]; found.append(b)
     ways = {}; nodes = {}
     for o in FP(pbf, E.WAY).with_filter(ID({w for b in found for w in b.ways})): ways[o.id] = [n.ref for n in o.nodes]
-    found = [b for b in found if b.ways and all(w in ways for w in b.ways)]
-    for o in FP(pbf, E.NODE).with_filter(ID({n for b in found for w in b.ways for n in ways[w]})): nodes[o.id] = (o.location.lon, o.location.lat)
-    found = [b for b in found if all(n in nodes for w in b.ways for n in ways[w])]
+    for o in FP(pbf, E.NODE).with_filter(ID({n for w in ways.values() for n in w})): nodes[o.id] = (o.location.lon, o.location.lat)
+    for b in found: good = [w for w in b.ways if w in ways and all(n in nodes for n in ways[w])]; b.lost = len(b.ways) - len(good); b.ways = good
+    found = [b for b in found if b.ways]
     if not found: fail('w pliku nie ma granic')
     return found, ways, nodes
 def shore(parts, left):
@@ -207,7 +230,9 @@ def shore(parts, left):
         if mine: b.shape = shapely.union_all([b.shape, unary_union(mine).intersection(left)], grid_size=1e-5)
 def outlines(parts):
     """Obrysy uproszczone wspólnie, więc sąsiednie regiony mają tę samą linię: bez szpar i zakładek."""
-    net = linemerge(shapely.union_all([b.shape.boundary for b in parts], grid_size=1e-5)); net = net if net.geom_type == 'MultiLineString' else MultiLineString([net])
+    net = shapely.union_all([b.shape.boundary for b in parts], grid_size=1e-5)
+    if net.geom_type != 'LineString': net = linemerge(net)      # kraj z jednej zamkniętej linii: nie ma czego łączyć
+    if net.geom_type != 'MultiLineString': net = MultiLineString([net])
     faces = list(polygonize(unary_union(net.simplify(OUTLINE_KM, preserve_topology=True)))); own = {b: [] for b in parts}
     for b in parts: shapely.prepare(b.shape)
     for f in faces:
@@ -219,22 +244,43 @@ def outlines(parts):
         b.outline = MultiPolygon([Polygon(p.exterior, [h for h in p.interiors if Polygon(h).area >= SMALL_KM2]) for i, p in enumerate(polys) if i == 0 or p.area >= SMALL_KM2])
 def divide(pbf, code, conf, megabytes):
     """Części kraju jako [Border] (same pliki) i grupy (kraj, ewentualnie część dzielona dalej)."""
-    found, ways, nodes = borders(pbf)
+    found, ways, nodes = borders(pbf, {i for d in conf.get('deeper', {}).values() if isinstance(d, list) for i in d})
     top = next((b for b in found if b.level == 2 and code in (b.tags.get('ISO3166-1'), b.tags.get('ISO3166-1:alpha2'))), None) or fail(f'brak granicy państwa {code} w pliku źródłowym')
     lats = [nodes[n][1] for w in top.ways for n in ways[w]]; plane = Plane((min(lats) + max(lats)) / 2)
+    title = lambda b: f'{b.tags.get("name:en") or b.tags.get("name")} (relacja {b.relation})'
     def shape(b):
-        if b.shape is None: b.lines = [LineString([(nodes[n][0] * plane.x, nodes[n][1] * plane.y) for n in ways[w]]) for w in dict.fromkeys(b.ways) if len(ways[w]) > 1]; b.shape = shapely.build_area(shapely.GeometryCollection(b.lines))
-        return b.shape
-    shapely.prepare(shape(top))
+        """Obszar granicy; pusty, gdy nie da się jej domknąć. Krótkie luki zamyka prosta linia – ta sama dla kraju i jego regionu, bo brakuje im tego samego odcinka."""
+        if b.shape is not None: return b.shape
+        b.lines = [LineString([(nodes[n][0] * plane.x, nodes[n][1] * plane.y) for n in ways[w]]) for w in dict.fromkeys(b.ways) if len(ways[w]) > 1]; b.shape = Polygon()
+        if b.lost:
+            ends = {}
+            for l in b.lines:
+                for p in (l.coords[0], l.coords[-1]): ends[p] = ends.get(p, 0) + 1
+            loose = [p for p, n in ends.items() if n % 2]; gap = 0
+            while loose: p = loose.pop(); q = min(loose, key=lambda q: math.dist(p, q)); loose.remove(q); b.lines.append(LineString([p, q])); gap += math.dist(p, q)
+            if gap > min(GAP_KM, 0.05 * sum(l.length for l in b.lines)): return b.shape
+            log(f'uwaga: w pliku brakuje {b.lost} odcinków granicy {title(b)}; domykam {gap:.1f} km prostą linią')
+        b.shape = shapely.build_area(shapely.GeometryCollection(b.lines)); return b.shape
+    if shape(top).is_empty:
+        # zapas: kraj jako suma swoich części (bez morza)
+        parts = [shape(b) for b in found if b.level == (conf.get('level') or 4) and b.tags.get('ISO3166-2', '').startswith(code + '-')]
+        if not parts or any(p.is_empty for p in parts): fail(f'granicy państwa {title(top)} nie da się złożyć: brakuje {top.lost} odcinków')
+        log(f'uwaga: granica państwa {title(top)} jest niepełna; biorę sumę {len(parts)} części'); top.shape = unary_union(parts)
+    shapely.prepare(top.shape)
     def inside(area, level):
         out = []
         for b in found:
-            if b.level != level: continue
+            if b.relation not in level if isinstance(level, list) else b.level != level: continue
             iso = b.tags.get('ISO3166-2', '')
             if iso and not iso.startswith(code + '-'): continue
             s = shape(b)
-            if s.is_empty: log('uwaga: pomijam niedomkniętą granicę', b.tags.get('name')); continue
-            if area.shape.contains(s.representative_point()): out.append(b)
+            if not s.is_empty:
+                if area.shape.contains(s.representative_point()): out.append(b)
+                elif iso and area is top: log('uwaga: pomijam część leżącą poza granicą państwa:', title(b))
+                continue
+            # niepełna granica: sąsiad ma tu tylko brzeg, ale własny region nie może zniknąć po cichu
+            own = shapely.points([nodes[n] for w in b.ways for n in ways[w]]) if not iso else None
+            if iso or shapely.contains(area.shape, shapely.transform(own, lambda a: a * [plane.x, plane.y])).mean() > 0.5: fail(f'niepełna granica części kraju: {title(b)}, brakuje {b.lost} odcinków')
         return out
     top.id = code.lower(); groups = [top]; level = conf.get('level')
     if not level and megabytes > conf.get('whole', WHOLE_MB):
@@ -253,13 +299,14 @@ def divide(pbf, code, conf, megabytes):
                 parts += small
             else: parts.append(b)
         if len(parts) < 2: fail(f'podział na poziomie {level} nic nie dał')
+        if len(parts) != conf.get('parts', len(parts)): fail(f'{code}: części jest {len(parts)}, a powinno być {conf["parts"]}: ' + ', '.join(title(b) for b in parts))
     else: groups = []
     for b in parts: b.land = b.shape.area
     left = top.shape.difference(unary_union([b.shape for b in parts])); log(f'{len(parts)} części; {left.area:.0f} z {top.shape.area:.0f} km² poza podziałem (zwykle morze) dostają najbliższe')
     if left.area > 1: shore(parts, left)
     outlines(parts); return parts, groups, plane
 def naming(b, conf, known):
-    t = b.tags; local = t.get('name', ''); latin = bool(re.match(r'^[^\u0370-\uffff]*$', local)); en = t.get('name:en') or local; pl = t.get('name:pl') or (local if latin else en)
+    t = b.tags; local = t.get('name', ''); latin = bool(re.match(r'^[^\u0370-\uffff]*$', local)); en = t.get('name:en') or local; pl = conf.get('names', {}).get(b.relation) or t.get('name:pl') or (local if latin else en)
     cut = lambda s, k: re.sub(conf.get(k, r'^$'), '', s) or s; pl = cut(pl, 'trim'); pl = pl[:1].upper() + pl[1:]
     if b.id is None and b.relation in known: b.id = known[b.relation]
     if b.id is None:
@@ -354,7 +401,7 @@ def poly(path, shape):
         f.write('END\n')
 def build(name, release, previous=None, passes=None, keep=False, level=None, tiles_from=None):
     code, conf = country(name); conf = {**conf, 'code': code}; box = f'{WORK}/build/{code.lower()}'; shutil.rmtree(box, ignore_errors=True); os.makedirs(box)
-    if level: conf['level'] = level
+    if level: conf['level'] = level; conf.pop('parts', None)
     if TIGHT and keep: fail('TIGHT=1 kasuje źródło, nie łącz z --keep')
     folder = f'{OUT}/{release}'; os.makedirs(folder, exist_ok=True); logs = f'{WORK}/log'; os.makedirs(logs, exist_ok=True); logfile = f'{logs}/{code.lower()}.log'; open(logfile, 'w').close()
     planetiler = tool('planetiler.jar'); pm = tool('pmtiles'); jvm = java(); times = {}; t0 = time.time()
