@@ -98,9 +98,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h "$GITHUB_WORKSPACE"; free -h
       - name: Budowa
-        run: python3 regions.py build "$COUNTRY" --release "$RELEASE" --previous state/previous.json
+        shell: bash      # z pipefail: tee nie może ukryć błędu
+        run: python3 regions.py build "$COUNTRY" --release "$RELEASE" --previous state/previous.json 2>&1 | tee wynik.txt
       - name: Sprawdzenie
-        run: python3 regions.py check "$COUNTRY" --previous state/previous.json
+        shell: bash
+        run: python3 regions.py check "$COUNTRY" --previous state/previous.json 2>&1 | tee -a wynik.txt
       - name: Wgranie do wydania roboczego
         run: gh release upload "$RELEASE" "$REGIONS_DIR/out/$RELEASE"/*.pmtiles --clobber
       - uses: actions/upload-artifact@v7
@@ -109,7 +111,11 @@ jobs:
           path: ${{ env.REGIONS_DIR }}/out/countries/*.json
       - name: Dziennik po błędzie
         if: failure()
-        run: tail -n 60 "$REGIONS_DIR"/log/*.log; df -h "$GITHUB_WORKSPACE"
+        run: |
+          tail -n 60 "$REGIONS_DIR"/log/*.log || true; df -h "$GITHUB_WORKSPACE"
+          # skrót w adnotacji: widać go bez otwierania dziennika
+          text=$({ tail -n 8 wynik.txt; grep -hiE 'exception|error|killed|no space' "$REGIONS_DIR"/log/*.log | tail -n 6; df -h --output=avail "$GITHUB_WORKSPACE" | tail -n 1; } 2>/dev/null | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=$COUNTRY::$text"
 
   publish:
     needs: [plan, build]
